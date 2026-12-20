@@ -1,6 +1,6 @@
 {
   "name": "haven-aol",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Haven-AOL (Always Online): decrypt-side library for conditional token-gated access on DFINITY ICP — smart access management for web3, DAOs, DataDAOs, and agent swarms",
   "type": "module",
   "main": "dist/index.js",

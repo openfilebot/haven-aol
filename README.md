@@ -242,6 +242,12 @@ Source: [`packages/typescript/src/v3.ts`](packages/typescript/src/v3.ts)
 
 Tests: [`packages/typescript/src/test/v3.test.ts`](packages/typescript/src/test/v3.test.ts)
 
+### Flexible Byte Layout (`fbl` / `fbl.ts`)
+
+For files larger than one Filecoin piece, both SDKs implement the IPLD Flexible Byte Layout: `plan_leaves` / `planLeaves` splits a (usually FEE-encrypted) blob into leaves, `encode_root` / `encodeRoot` builds a recursive `NestedByteList` tree under one root CID, and `FblReader` / `createFblReader` resolves that root with a consumer-supplied whole-leaf `fetchBlock` and serves `read_at` / `readRange` byte ranges — including range-decryptable FEE ciphertext. Byte parity across Python and TypeScript is pinned by [`tests/fixtures/fbl-vectors.json`](tests/fixtures/fbl-vectors.json). Note the FBL spec's warning that declared lengths are **not secure**: `size()` returns a declared total that's verified leaf-by-leaf on read, and it must never drive quota, billing, buffer allocation, or piece-size accounting — use actual piece sizes for those.
+
+Source: [`packages/python/src/haven_aol/fbl.py`](packages/python/src/haven_aol/fbl.py), [`packages/typescript/src/fbl.ts`](packages/typescript/src/fbl.ts)
+
 ---
 
 ## Cross-stack verification

@@ -1,6 +1,6 @@
 [project]
 name = "haven-aol"
-version = "0.1.0"
+version = "0.2.0"
 description = "Haven-AOL (Always Online): upload-side encryption for conditional token-gated access on DFINITY ICP — DAOs, DataDAOs, agent swarms, and shared web3 resources"
 requires-python = "==3.14.*"
 dependencies = [

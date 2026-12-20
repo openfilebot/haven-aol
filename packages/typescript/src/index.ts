@@ -62,6 +62,21 @@ export {
   buildGateRequestV4TypedData,
 } from "./v4.js";
 
+// ── FBL (additive — Flexible Byte Layout for files over one piece) ────────────
+
+export type { FetchBlock, FblReader, FblErrorCode } from "./fbl.js";
+export {
+  LEAF_SIZE_BYTES,
+  FANOUT,
+  MAX_DEPTH,
+  MAX_LEAVES,
+  FBL_LAYOUT_ID,
+  FblError,
+  planLeaves,
+  encodeRoot,
+  createFblReader,
+} from "./fbl.js";
+
 // ── Haven OS cross-site bridge (haven-os:v1) ──────────────────────────────────
 
 export type {
