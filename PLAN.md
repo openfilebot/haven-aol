@@ -130,6 +130,41 @@ Haven's ciphertext format is FEE (FRC-0120), implemented in haven-cli at
   falls back to `sha256:{plaintext_hash}`. Encrypt-then-slice (§3.2) thus
   creates no CID circularity for any gate mode.
 
+### 1.5 Retrieval: single-piece and range fetch are proven, not assumed
+
+Checked 2026-12-20 against two codebases. The reader's `fetchBlock`
+primitive (§3.5) is implementable today:
+
+- haven-cli already downloads **one piece by PieceCID**:
+  `download()` routes a PieceCID to `_downloadPieceFromFoc`
+  (`js-services/synapse-wrapper.ts:1873`, `:1892`), which resolves a
+  retrieval URL for that piece and streams it with `downloadStream({
+  expectedPieceCid })`. Providers are also probed per piece with
+  `Range: bytes=0-0` (`probeRangeCapability`, `:529`; `rangeCapable` =
+  HTTP 206 with a well-formed `Content-Range`).
+- `openfilebot/foc-local-first-android` (v0.8.0, commit `16b5ecb`) is a
+  published Kotlin library built entirely on per-piece retrieval:
+  `PieceRef` is just a PieceCID + size + provider URLs; `RemoteStore`
+  races every provider copy of `/piece/{pieceCid}`; and `SeekablePiece`
+  exposes `readAt(offset, length)` over an in-flight piece so media
+  extractors can seek before the download finishes. Its
+  `ExtentCoordinator` (1,319 lines) stripes HTTP `Range` requests across
+  providers at logical-block granularity (`LogicalBlockMap`).
+- Range support is **per-endpoint, not guaranteed**: the Android library
+  learns it (`EndpointStats`, `RangeCapability.VERIFIED_206` vs
+  `UNSUPPORTED_200`); an origin that answers a ranged request with 200 OK
+  is recorded as range-unsupported and sub-range reads there fail closed
+  or fall back. haven-cli's probe shows the same expectation.
+- `SeekablePiece`'s own contract names this plan's encryption alignment:
+  bytes read before whole-piece PieceCIDv2 verification completes should
+  be authenticated per chunk, "e.g. FRC-0120 FEE AES-256-GCM per-chunk
+  tags" — exactly the FEE STREAM property in §1.4.
+
+Consequence: Phase 0 no longer gates on whether single-piece fetch exists.
+It does. What remains consumer work is an adapter: haven-cli's download
+API streams a whole piece to a file path, while the FBL reader wants
+bytes back from `fetchBlock` (the Android `SeekablePiece.readAt` shape).
+
 ---
 
 ## 2. Goal and success criteria
@@ -199,9 +234,12 @@ a parameter of the encoder (`plan_leaves`), not baked into the reader; the
 reader must accept any leaf sizes the tree declares. Unencrypted files use
 the same default leaf size for uniformity.
 
-Assumption to keep visible: **retrieval fetches whole leaves.** Do not design
-for sub-leaf range fetches from a piece until Phase 0 (§5) proves Synapse
-retrieval supports them. Small leaves are what make this assumption cheap.
+Portability rule: **the reader contract is whole-leaf fetch.** A consumer's
+`fetchBlock` must work against any endpoint, including ones that ignore
+`Range` and answer 200 (see §1.5). A consumer *may* optimise inside
+`fetchBlock` with verified-206 range requests (the Android
+`ExtentCoordinator` model), but the reader must never require sub-leaf
+range support. Small leaves are what keep the portable baseline cheap.
 
 ### 3.4 Encoding: DAG-CBOR, kinded union, no new dependencies
 
@@ -349,12 +387,14 @@ archive it once the code lands and the README paragraph exists.
 
 ## 5. Work plan
 
-**Phase 0 — verify the two load-bearing assumptions (half a day, blocking).**
+**Phase 0 — re-confirm two code facts (an hour, not a gate).**
 1. Confirm FEE chunk independence from code (already done for this plan,
    §1.4 — re-confirm `_chunk_nonce` has not changed).
-2. In haven-cli, confirm retrieval can fetch one whole piece by PieceCID
-   without fetching siblings *(unverified)*. If it cannot, stop and report:
-   the leaf-fetch model, not the codec, must change first.
+2. Single-piece retrieval is already proven (§1.5): haven-cli's
+   `_downloadPieceFromFoc` and the Android library's per-`PieceRef`
+   retrieval. No verification spike is needed. The only open check is
+   mechanical: confirm the consumer `fetchBlock` adapter (§7) can return
+   bytes for one leaf PieceCID without a file-path round-trip.
 3. Confirm `encode`-only-for-multi-leaf keeps every existing CID stable:
    run haven-cli's existing single-block and synapse-wrapper tests.
 
@@ -413,9 +453,14 @@ surface; they are listed so the implementing agent does not build them here.
   player buffering — FBL+FEE enable the range reads; they do not provide
   the ladder. The `haven.video.drip.*` records are the natural home for
   per-rung roots.
-- **haven-cli download/player:** implement `fetch_block` over piece
-  retrieval, wrap with `FblReader` as a `RangeSource`, feed the existing
-  `decrypt_range` (`haven_cli/cli/download.py:632` already calls it).
+- **haven-cli download/player:** implement `fetch_block` over the existing
+  per-piece retrieval (`_downloadPieceFromFoc`,
+  `synapse-wrapper.ts:1892`), adapting its file-path streaming to return
+  bytes; or follow the Android model (`SeekablePiece.readAt`) where a
+  seekable handle already exists. Wrap with `FblReader` as a `RangeSource`,
+  feed the existing `decrypt_range` (`haven_cli/cli/download.py:632`
+  already calls it). Use verified-206 range fetches inside `fetch_block`
+  only as an optimisation; whole-leaf fetch is the contract (§3.3).
 - **openfilebot:** `dsh-storage-synapse` implements the same split/join;
   `seg` / `drip.part` records map 1:1 to leaves (`segment_index` == leaf
   order). Treat `payload.size` as unverified: compare against summed actual
@@ -429,7 +474,7 @@ surface; they are listed so the implementing agent does not build them here.
 | Risk | Mitigation in this plan |
 |---|---|
 | Hand-rolled DAG-CBOR diverges between languages | Fixtures pin every byte; Phase 1 exit gate is parity, not features |
-| Synapse retrieval can't fetch single pieces (Phase 0.2 fails) | Blocking check before codec work; codec itself is retrieval-agnostic |
+| Endpoint ignores `Range` (200 instead of 206) | Proven real (§1.5); whole-leaf fetch is the contract, ranges only as verified optimisation |
 | Malicious tree (lying lengths, depth bombs) | §3.5 typed errors, `MAX_DEPTH`/`MAX_LEAVES`, no allocation from declared lengths |
 | Many small pieces slow uploads (128+ pieces per GiB) | Accepted for v1; leaf size is an encoder parameter, revisit with real upload timings |
 | Encoder algorithm baked into readers | Spec forbids it (§1.2.1); readers depend only on schema + `read_at` semantics, so a v2 layout stays readable |
@@ -440,6 +485,9 @@ surface; they are listed so the implementing agent does not build them here.
 - haven-cli: `js-services/synapse-wrapper.ts`, `js-services/single-block-car.ts`,
   `haven_cli/pipeline/upload_limits.py`, `haven_cli/crypto/fee.py`,
   `haven_cli/pipeline/steps/encrypt_step.py`, `haven_cli/cli/download.py`
+- foc-local-first-android (v0.8.0): `foc-cache/.../SeekablePiece.kt`,
+  `ExtentCoordinator.kt`, `LogicalBlockMap.kt`, `RemoteStore.kt`,
+  `PieceRef.kt`, `README.md` (§1.5 per-piece retrieval evidence)
 - This repo: `packages/python/src/haven_aol/v3.py`, `v4.py` (house style),
   `packages/typescript/src/index.ts`, `tests/fixtures/derivation-v4-vectors.json`
   (fixture shape), `tests/README.md` (test commands)
