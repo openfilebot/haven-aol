@@ -135,11 +135,11 @@ function parseCid(cid: Uint8Array): number {
   return codec;
 }
 
-const cidKey = (cid: Uint8Array) => Buffer.from(cid).toString("hex");
+const cidKey = (cid: Uint8Array) => [...cid].map((b) => b.toString(16).padStart(2, "0")).join("");
 
 // ── Minimal deterministic DAG-CBOR ─────────────────────────────────
 
-type CborValue = number | Uint8Array | CborValue[] | CborLink;
+type CborValue = number | string | Uint8Array | CborValue[] | CborLink | Map<string, CborValue>;
 
 class CborLink {
   constructor(readonly cid: Uint8Array) {}
@@ -220,6 +220,10 @@ function decodeAt(data: Uint8Array, pos: number, depth: number): [CborValue, num
     if (p + value > data.length) throw invalid("truncated CBOR byte string");
     return [data.slice(p, p + value), p + value];
   }
+  if (major === 3) {
+    if (p + value > data.length) throw invalid("truncated CBOR text string");
+    return [new TextDecoder().decode(data.slice(p, p + value)), p + value];
+  }
   if (major === 4) {
     const items: CborValue[] = [];
     for (let i = 0; i < value; i++) {
@@ -227,6 +231,16 @@ function decodeAt(data: Uint8Array, pos: number, depth: number): [CborValue, num
       items.push(item); p = np;
     }
     return [items, p];
+  }
+  if (major === 5) {
+    const map = new Map<string, CborValue>();
+    for (let i = 0; i < value; i++) {
+      const [k, np] = decodeAt(data, p, depth + 1);
+      if (typeof k !== "string") throw invalid("CBOR map key is not text");
+      const [v, np2] = decodeAt(data, np, depth + 1);
+      map.set(k, v); p = np2;
+    }
+    return [map, p];
   }
   if (major === 6) {
     if (value !== 42) throw invalid(`unsupported CBOR tag ${value}`);
@@ -425,4 +439,135 @@ export function createFblReader(opts: {
   }
 
   return { size, readRange };
+}
+
+// ── Manifest CAR (consumer discovery; mirrors haven-cli `fbl.py`) ──
+// The manifest piece holds a CARv1 whose root is the FBL root CID. One
+// extra block, `{haven_fbl_piece_index: [pieceCid, ...]}`, maps the
+// tree's leaves (in order) to the pieces that store them, so a reader
+// that can locate the manifest piece needs no extra Arkiv/on-chain
+// field. Lengths stay hints (FBL spec: length is not secure).
+
+export const INDEX_MARKER = "haven_fbl_piece_index";
+
+const B32 = "abcdefghijklmnopqrstuvwxyz234567";
+
+/** CIDv1 bytes → base32 (`b…`) string. */
+export function cidBytesToStr(cid: Uint8Array): string {
+  let bits = 0, acc = 0, out = "b";
+  for (const byte of cid) {
+    acc = (acc << 8) | byte; bits += 8;
+    while (bits >= 5) { out += B32[(acc >> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += B32[(acc << (5 - bits)) & 31];
+  return out;
+}
+
+/** Base32 (`b…`) CID string → CIDv1 bytes. Throws on anything else. */
+export function cidStrToBytes(text: string): Uint8Array {
+  if (!text.startsWith("b")) throw invalid("only base32 (b…) CIDs are supported");
+  const out: number[] = [];
+  let bits = 0, acc = 0;
+  for (const ch of text.slice(1)) {
+    const v = B32.indexOf(ch);
+    if (v < 0) throw invalid(`bad base32 char ${ch}`);
+    acc = (acc << 5) | v; bits += 5;
+    if (bits >= 8) { out.push((acc >> (bits - 8)) & 0xff); bits -= 8; }
+  }
+  return new Uint8Array(out);
+}
+
+/** Cheap pre-filter: FBL roots are dag-cbor CIDs. The manifest index is the proof. */
+export function isFblRootCandidate(cid: Uint8Array | string): boolean {
+  try {
+    const raw = typeof cid === "string" ? cidStrToBytes(cid) : cid;
+    const [, p] = decodeVarint(raw, 0);
+    const [codec] = decodeVarint(raw, p);
+    return codec === CODEC_DAG_CBOR;
+  } catch { return false; }
+}
+
+function cidByteLength(data: Uint8Array, pos: number): number {
+  let p = pos;
+  [, p] = decodeVarint(data, p); // version
+  [, p] = decodeVarint(data, p); // codec
+  [, p] = decodeVarint(data, p); // hash code
+  const [len, after] = decodeVarint(data, p);
+  return after - pos + len;
+}
+
+/** Parse a manifest CARv1 into `{cidHex: blockBytes}`. Throws on malformed input. */
+export function parseManifestCar(data: Uint8Array): Map<string, Uint8Array> {
+  if (!data.length) throw invalid("empty manifest CAR");
+  const [headerLen, hp] = decodeVarint(data, 0);
+  const header = cborDecode(data.slice(hp, hp + headerLen));
+  if (!(header instanceof Map) || header.get("version") !== 1) throw invalid("not a CARv1 header");
+  let pos = hp + headerLen;
+  const blocks = new Map<string, Uint8Array>();
+  while (pos < data.length) {
+    const [sectionLen, sp] = decodeVarint(data, pos);
+    const section = data.slice(sp, sp + sectionLen);
+    if (section.length !== sectionLen) throw invalid("truncated CAR section");
+    const clen = cidByteLength(section, 0);
+    blocks.set(cidKey(section.slice(0, clen)), section.slice(clen));
+    pos = sp + sectionLen;
+  }
+  return blocks;
+}
+
+/** Ordered leaf PieceCIDs from the manifest index block, or null. */
+export function extractPieceIndex(blocks: Map<string, Uint8Array>): string[] | null {
+  for (const block of blocks.values()) {
+    let value: CborValue;
+    try { value = cborDecode(block); } catch { continue; }
+    if (value instanceof Map && value.has(INDEX_MARKER)) {
+      const pieces = value.get(INDEX_MARKER);
+      if (Array.isArray(pieces) && pieces.length > 0 &&
+          pieces.every((p) => typeof p === "string" && p.startsWith("bafkzcib"))) {
+        return pieces as string[];
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+export interface FblLeafPiece { cid: string; piece: string; length: number }
+
+function flattenManifest(cid: Uint8Array, blocks: Map<string, Uint8Array>, depth: number,
+                          out: { cid: string; length: number | null }[]): void {
+  if (depth > MAX_DEPTH) throw invalid("FBL tree deeper than MAX_DEPTH");
+  const codec = parseCid(cid);
+  if (codec === CODEC_RAW) { out.push({ cid: cidBytesToStr(cid), length: null }); return; }
+  if (codec !== CODEC_DAG_CBOR) throw invalid(`unsupported CID codec 0x${codec.toString(16)}`);
+  const block = blocks.get(cidKey(cid));
+  if (!block) throw invalid(`FBL block ${cidBytesToStr(cid)} missing from manifest`);
+  const value = cborDecode(block);
+  if (!Array.isArray(value)) throw invalid("FBL node is not a NestedByteList");
+  for (const el of value) {
+    if (!Array.isArray(el) || el.length !== 2) throw invalid("NestedByteList entry must be [length, part]");
+    const [length, part] = el as [number, CborValue];
+    if (typeof length !== "number" || !Number.isInteger(length) || length < 0)
+      throw invalid("NestedByteList length is not a non-negative int");
+    const before = out.length;
+    if (part instanceof CborLink) flattenManifest(part.cid, blocks, depth + 1, out);
+    else if (part instanceof Uint8Array) continue; // inline leaf: no piece
+    else throw invalid("unsupported NestedByteList part");
+    if (out.length === before + 1 && out[before].length === null) out[before].length = length;
+  }
+}
+
+/** `[{cid, piece, length}]` from a parsed manifest, or null (legacy/single-piece CAR). */
+export function leafPiecesFromManifest(rootCid: Uint8Array | string,
+                                       blocks: Map<string, Uint8Array>): FblLeafPiece[] | null {
+  const pieces = extractPieceIndex(blocks);
+  if (!pieces) return null;
+  try {
+    const root = typeof rootCid === "string" ? cidStrToBytes(rootCid) : rootCid;
+    const leaves: { cid: string; length: number | null }[] = [];
+    flattenManifest(root, blocks, 0, leaves);
+    const real = leaves.filter((l) => l.cid);
+    if (real.length !== pieces.length || real.length > MAX_LEAVES) return null;
+    return real.map((leaf, i) => ({ cid: leaf.cid, piece: pieces[i], length: leaf.length ?? 0 }));
+  } catch { return null; }
 }

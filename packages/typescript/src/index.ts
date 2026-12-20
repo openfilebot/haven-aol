@@ -75,7 +75,15 @@ export {
   planLeaves,
   encodeRoot,
   createFblReader,
+  INDEX_MARKER,
+  cidBytesToStr,
+  cidStrToBytes,
+  isFblRootCandidate,
+  parseManifestCar,
+  extractPieceIndex,
+  leafPiecesFromManifest,
 } from "./fbl.js";
+export type { FblLeafPiece } from "./fbl.js";
 
 // ── Haven OS cross-site bridge (haven-os:v1) ──────────────────────────────────
 
