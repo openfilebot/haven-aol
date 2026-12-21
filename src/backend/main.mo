@@ -450,6 +450,21 @@ persistent actor {
   let marketCapCache = Map.empty<Text, MarketCapCacheEntry>();
   let tokenDecimalsCache = Map.empty<Text, Nat>();
 
+  // ── Monthly Active Users (MAU) counter (30-day epoch aligned) ──────
+  // Self-rotating, zero-maintenance unique-wallet tracker keyed by
+  // `currentEpoch()` (EPOCH_LENGTH_SECONDS = 2,592,000s = 30 days).
+  //   • `mauCurrentWallets` holds deduplicated lowercased EVM addresses
+  //     for the active epoch ONLY. On the first successful request of a
+  //     new epoch it is replaced with `Map.empty()`, releasing the prior
+  //     epoch's strings for GC without any cron/janitor endpoint.
+  //   • `mauByEpoch` retains only aggregate `Nat` counts per 30-day epoch
+  //     (~12 entries/year), powering O(1) unauthenticated public queries
+  //     without leaking wallet addresses.
+  // Survives upgrades automatically under `persistent actor`.
+  var mauEpoch : ?Nat = null;
+  var mauCurrentWallets = Map.empty<Text, Bool>();
+  let mauByEpoch = Map.empty<Nat, Nat>();
+
 
   // EVM RPC canister reference.
   //
@@ -1528,6 +1543,7 @@ persistent actor {
         };
       };
 
+      recordActiveWallet(req.evmAddress);
       #ok({ encrypted_key = encryptedKey; verification_key = verificationKey });
     } catch (e) {
       #err(#VetKDError(Error.message(e)));
@@ -1636,6 +1652,7 @@ persistent actor {
         };
       };
 
+      recordActiveWallet(req.evmAddress);
       #ok({ keys = VarArray.toArray(keys); verification_key = verificationKey });
     } catch (e) {
       #err(#VetKDError(Error.message(e)));
@@ -2156,6 +2173,7 @@ persistent actor {
           resp.public_key;
         };
       };
+      recordActiveWallet(req.evmAddress);
       #ok({ encrypted_key = encryptedKey; verification_key = verificationKey });
     } catch (e) {
       #err(#VetKDError(Error.message(e)));
@@ -2287,6 +2305,7 @@ persistent actor {
           resp.public_key;
         };
       };
+      recordActiveWallet(req.evmAddress);
       #ok({ keys = VarArray.toArray(keys); verification_key = verificationKey });
     } catch (e) {
       #err(#VetKDError(Error.message(e)));
@@ -2454,6 +2473,7 @@ persistent actor {
           resp.public_key;
         };
       };
+      recordActiveWallet(req.evmAddress);
       #ok({ encrypted_key = encryptedKey; verification_key = verificationKey });
     } catch (e) {
       #err(#VetKDError(Error.message(e)));
@@ -2468,6 +2488,59 @@ persistent actor {
   /// against the canister's own clock.
   public query func getCurrentEpoch() : async Nat {
     currentEpoch();
+  };
+
+  // ── Monthly Active Users (MAU) helpers & public queries ────────────
+
+  /// Record a verified active EVM wallet in the current 30-day epoch.
+  /// Invoked only after EIP-712 signature recovery, policy gates, and key
+  /// derivation / attestation succeed, so rejected or spam requests never
+  /// inflate the counter. Self-rotates `mauCurrentWallets` when
+  /// `currentEpoch()` advances.
+  func recordActiveWallet(evmAddress : Text) {
+    let ep = currentEpoch();
+    switch (mauEpoch) {
+      case (?tracked) {
+        if (ep > tracked) {
+          mauCurrentWallets := Map.empty<Text, Bool>();
+          mauEpoch := ?ep;
+        };
+      };
+      case null {
+        mauCurrentWallets := Map.empty<Text, Bool>();
+        mauEpoch := ?ep;
+      };
+    };
+    let addr = toLowerHex(stripHexPrefix(evmAddress));
+    if (Map.get(mauCurrentWallets, Text.compare, addr) == null) {
+      Map.add(mauCurrentWallets, Text.compare, addr, true);
+      let prev = switch (Map.get(mauByEpoch, Nat.compare, ep)) {
+        case (?n) { n };
+        case null { 0 };
+      };
+      Map.add(mauByEpoch, Nat.compare, ep, prev + 1);
+    };
+  };
+
+  /// Public O(1) query: count of unique verified EVM wallets that completed
+  /// at least one gate or attestation request during the current 30-day
+  /// epoch (`currentEpoch()`). Returns `0` at the start of a new epoch
+  /// before any request arrives.
+  public query func getMonthlyActiveUsers() : async Nat {
+    switch (Map.get(mauByEpoch, Nat.compare, currentEpoch())) {
+      case (?n) { n };
+      case null { 0 };
+    };
+  };
+
+  /// Public O(1) query: count of unique verified EVM wallets recorded for a
+  /// specific 30-day `epoch` (current or historical). Returns `0` if no
+  /// activity was recorded in `epoch`.
+  public query func getMonthlyActiveUsersByEpoch(epoch : Nat) : async Nat {
+    switch (Map.get(mauByEpoch, Nat.compare, epoch)) {
+      case (?n) { n };
+      case null { 0 };
+    };
   };
 
   // ── Attestation endpoints ──────────────────────────────────────────
@@ -2585,6 +2658,7 @@ persistent actor {
         key_id = schnorrKeyId();
       });
 
+      recordActiveWallet(req.evmAddress);
       #ok({ attestation = attestation; signature = signatureResult.signature });
     } catch (e) {
       #err(#VetKDError("t-Schnorr signing failed: " # Error.message(e)));
@@ -2925,6 +2999,7 @@ persistent actor {
       };
     });
 
+    recordActiveWallet(req.evmAddress);
     #ok({
       evmAddress = req.evmAddress;
       chain = req.chain;

@@ -23,7 +23,14 @@ export { VALID_CHAINS } from "./types.js";
 export { parseGateMetadata, parseGateMetadataAny } from "./metadata.js";
 export { computeDerivationInput } from "./derivation.js";
 export { createTransportKeyPair, recoverVetKey, ibeDecryptAesKey, decryptFile } from "./crypto.js";
-export { requestDecryptionKey, batchRequestDecryptionKey, fetchVerificationKey, fetchVerificationKeyV4, fetchAttestationPublicKey } from "./canister.js";
+export {
+  requestDecryptionKey,
+  batchRequestDecryptionKey,
+  fetchVerificationKey,
+  fetchVerificationKeyV4,
+  fetchAttestationPublicKey,
+  fetchMonthlyActiveUsers,
+} from "./canister.js";
 export { decryptGatedFile, HavenAolError } from "./decrypt.js";
 export { buildGateRequestTypedData, buildBatchGateRequestTypedData, parseSignatureHex } from "./eip712.js";
 

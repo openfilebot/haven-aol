@@ -5,6 +5,9 @@ import { parseGateMetadata } from "../metadata.js";
 import { decryptFile } from "../crypto.js";
 import { HavenAolError } from "../decrypt.js";
 import { buildGateRequestTypedData, parseSignatureHex } from "../eip712.js";
+import { fetchMonthlyActiveUsers } from "../canister.js";
+import { IDL } from "@icp-sdk/core/candid";
+import type { HttpAgent } from "@icp-sdk/core/agent";
 
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -183,5 +186,82 @@ describe("eip712 helpers", () => {
 
   it("rejects invalid signature length", () => {
     assert.throws(() => parseSignatureHex("0x1234"), /65-byte/);
+  });
+});
+
+// ── fetchMonthlyActiveUsers ──
+
+describe("fetchMonthlyActiveUsers", () => {
+  const CANISTER_ID = "3gzy3-kaaaa-aaaan-q6y6q-cai";
+
+  function makeMockQueryAgent(
+    handler: (methodName: string, arg: Uint8Array) => Uint8Array,
+  ): HttpAgent {
+    return {
+      rootKey: new Uint8Array(0),
+      getPrincipal: async () => {
+        throw new Error("unused");
+      },
+      query: async (
+        _canisterId: unknown,
+        fields: { methodName: string; arg: Uint8Array | ArrayBuffer },
+      ) => ({
+        status: "replied",
+        reply: {
+          arg: handler(
+            fields.methodName,
+            fields.arg instanceof Uint8Array ? fields.arg : new Uint8Array(fields.arg),
+          ),
+        },
+      }),
+    } as unknown as HttpAgent;
+  }
+
+  it("queries getMonthlyActiveUsers when epoch is omitted", async () => {
+    let calledMethod = "";
+    let argByteLen = -1;
+    const agent = makeMockQueryAgent((methodName, arg) => {
+      calledMethod = methodName;
+      argByteLen = arg.byteLength;
+      return new Uint8Array(IDL.encode([IDL.Nat], [142n]));
+    });
+
+    const count = await fetchMonthlyActiveUsers(agent, CANISTER_ID);
+    assert.equal(calledMethod, "getMonthlyActiveUsers");
+    assert.ok(argByteLen > 0);
+    assert.equal(count, 142n);
+  });
+
+  it("queries getMonthlyActiveUsersByEpoch when epoch is provided", async () => {
+    let calledMethod = "";
+    let decodedEpoch = -1n;
+    const agent = makeMockQueryAgent((methodName, arg) => {
+      calledMethod = methodName;
+      const [ep] = IDL.decode([IDL.Nat], arg) as unknown as [bigint];
+      decodedEpoch = ep;
+      return new Uint8Array(IDL.encode([IDL.Nat], [89n]));
+    });
+
+    const count = await fetchMonthlyActiveUsers(agent, CANISTER_ID, 693n);
+    assert.equal(calledMethod, "getMonthlyActiveUsersByEpoch");
+    assert.equal(decodedEpoch, 693n);
+    assert.equal(count, 89n);
+  });
+
+  it("accepts epoch 0n and rejects negative epochs before touching the agent", async () => {
+    let calls = 0;
+    const agent = makeMockQueryAgent(() => {
+      calls += 1;
+      return new Uint8Array(IDL.encode([IDL.Nat], [0n]));
+    });
+
+    assert.equal(await fetchMonthlyActiveUsers(agent, CANISTER_ID, 0n), 0n);
+    assert.equal(calls, 1);
+
+    await assert.rejects(
+      () => fetchMonthlyActiveUsers(agent, CANISTER_ID, -1n),
+      RangeError,
+    );
+    assert.equal(calls, 1);
   });
 });

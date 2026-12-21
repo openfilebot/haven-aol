@@ -205,6 +205,16 @@ icp canister call backend getMarketCap '(
 grep -q 'err' /tmp/m13.out || { echo "FAIL M13: expected err for bogus Bond-mode token"; exit 1; }
 echo "OK"
 
+echo "== M14: getMonthlyActiveUsers public query returns nat =="
+icp canister call backend getMonthlyActiveUsers '()' --query "${ENV_IC[@]}" -o candid | tee /tmp/m14.out
+grep -Eq '\([0-9_]+ *: *nat\)' /tmp/m14.out || { echo "FAIL M14: expected nat count"; exit 1; }
+echo "OK"
+
+echo "== M15: getMonthlyActiveUsersByEpoch(0) public query returns nat =="
+icp canister call backend getMonthlyActiveUsersByEpoch '(0 : nat)' --query "${ENV_IC[@]}" -o candid | tee /tmp/m15.out
+grep -Eq '\([0-9_]+ *: *nat\)' /tmp/m15.out || { echo "FAIL M15: expected nat count for epoch 0"; exit 1; }
+echo "OK"
+
 # NOTE (Bond-mode acceptance follow-ups — need real bonded tokens + signed
 # requestDecryptionKeyV4 calls, so they are not in this signature-less script):
 #   • bonded token with Bond-as-oracle opens past its rung

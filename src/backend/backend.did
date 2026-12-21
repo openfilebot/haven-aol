@@ -246,5 +246,10 @@ service : {
   // entry, else the compiled-in default; null is reserved for future
   // chains — every current variant has a default).
   getBondConfig : (Chain) -> (opt BondConfig) query;
+  // ── Usage telemetry (public O(1) queries, 30-day epoch aligned) ──
+  // Unique verified EVM wallets active in `currentEpoch()`.
+  getMonthlyActiveUsers : () -> (nat) query;
+  // Unique verified EVM wallets active in a given 30-day `epoch`.
+  getMonthlyActiveUsersByEpoch : (nat) -> (nat) query;
 
 }

@@ -161,6 +161,15 @@ For use cases that need a **portable, verifiable proof** of token holding (witho
 
 Attestation payload fields: `evmAddress`, `chain`, `tokenAddress`, `threshold`, `balanceAtCheck`, `cidHash`, `timestamp` (Unix seconds). Canonical signing preimage: `HAVEN_ATTEST_V1:{chain}:...` (see `encodeAttestation` in `src/backend/main.mo`).
 
+### Usage telemetry (Monthly Active Users)
+
+Self-rotating, zero-maintenance unique-wallet counter aligned with the 30-day `currentEpoch()` clock. Every successful gate key derivation (v1, v3, v4 — including free-tier `threshold == 0`) and holding attestation (`attestHolding`, `batchAttestHolding`) records its verified lowercased `evmAddress` once per 30-day epoch. On the first successful request of a new epoch, the active wallet set resets automatically (no cron/janitor required) while aggregate `Nat` counts remain queryable in `O(1)` with zero wallet addresses retained historically or exposed publicly.
+
+| Method | Call type | Description |
+|--------|-----------|-------------|
+| `getMonthlyActiveUsers` | query | Unique verified EVM wallets active in `currentEpoch()` (`0` before first request of a new epoch) |
+| `getMonthlyActiveUsersByEpoch` | query | Unique verified EVM wallets recorded for a given 30-day `epoch` (`0` if none) |
+
 ---
 
 ## Gate error variants
@@ -191,7 +200,7 @@ icp canister call backend warmupVetKDPublicKeyV4 '()' -e ic --identity <YOUR_IDE
 icp canister call backend warmupAttestationPublicKey '()' -e ic --identity <YOUR_IDENTITY>
 ```
 
-TypeScript helpers: `fetchVerificationKey`, `fetchAttestationPublicKey` in [`packages/typescript/src/canister.ts`](packages/typescript/src/canister.ts).
+TypeScript helpers: `fetchVerificationKey`, `fetchVerificationKeyV4`, `fetchAttestationPublicKey`, `fetchMonthlyActiveUsers` in [`packages/typescript/src/canister.ts`](packages/typescript/src/canister.ts).
 
 ---
 

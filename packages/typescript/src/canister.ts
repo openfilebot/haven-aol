@@ -36,6 +36,8 @@ interface HavenAolCanisterActor {
   // context "accessol_v4" ⇒ distinct master public key from v1).
   getVetKDPublicKeyV4: ActorMethod<[], Uint8Array | number[]>;
   getAttestationPublicKey: ActorMethod<[], Uint8Array | number[]>;
+  getMonthlyActiveUsers: ActorMethod<[], bigint>;
+  getMonthlyActiveUsersByEpoch: ActorMethod<[bigint], bigint>;
 }
 
 // Candid IDL factory for the Haven-AOL backend canister
@@ -112,6 +114,8 @@ const idlFactory = () =>
     // Protocol v4 (market-cap-gated drip).
     getVetKDPublicKeyV4: IDL.Func([], [IDL.Vec(IDL.Nat8)], ["query"]),
     getAttestationPublicKey: IDL.Func([], [IDL.Vec(IDL.Nat8)], ["query"]),
+    getMonthlyActiveUsers: IDL.Func([], [IDL.Nat], ["query"]),
+    getMonthlyActiveUsersByEpoch: IDL.Func([IDL.Nat], [IDL.Nat], ["query"]),
   });
 
 // ============================================================================
@@ -295,4 +299,30 @@ export async function fetchAttestationPublicKey(
   const actor = getOrCreateActor(agent, canisterId);
   const result = await actor.getAttestationPublicKey();
   return new Uint8Array(result);
+}
+
+/**
+ * Query the canister's unique monthly active EVM wallet count (`O(1)` free query).
+ *
+ * When `epoch` is omitted, calls `getMonthlyActiveUsers()` for the canister's
+ * active 30-day `currentEpoch()`. When `epoch` is provided, calls
+ * `getMonthlyActiveUsersByEpoch(epoch)` for that specific 30-day epoch
+ * (`0n` if no activity was recorded).
+ */
+export async function fetchMonthlyActiveUsers(
+  agent: HttpAgent,
+  canisterId: string,
+  epoch?: bigint,
+): Promise<bigint> {
+  if (epoch !== undefined) {
+    if (typeof epoch !== "bigint" || epoch < 0n) {
+      throw new RangeError(
+        `fetchMonthlyActiveUsers: epoch must be a non-negative bigint, got ${String(epoch)}`,
+      );
+    }
+    const actor = getOrCreateActor(agent, canisterId);
+    return BigInt(await actor.getMonthlyActiveUsersByEpoch(epoch));
+  }
+  const actor = getOrCreateActor(agent, canisterId);
+  return BigInt(await actor.getMonthlyActiveUsers());
 }
