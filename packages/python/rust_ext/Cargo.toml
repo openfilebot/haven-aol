@@ -13,4 +13,4 @@ ic-vetkeys = "=0.9.0"
 # ic-vetkeys 0.9 uses ic-management-canister-types 0.7.x; the VetKDKeyId
 # type must match exactly, so this stays on the latest 0.7 release.
 ic-management-canister-types = "=0.7.1"
-rand = "=0.10.3"
+rand = "=0.10.5"

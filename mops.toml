@@ -2,8 +2,8 @@
 moc = "2.2.1"
 
 [dependencies]
-core = "2.6.2"
-sha2 = "0.3.2"
+core = "2.7.2"
+sha2 = "0.3.4"
 secp256k1 = "./packages/secp256k1"
 
 [canisters.backend]
