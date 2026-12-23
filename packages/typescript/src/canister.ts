@@ -302,7 +302,8 @@ export async function fetchAttestationPublicKey(
 }
 
 /**
- * Query the canister's unique monthly active EVM wallet count (`O(1)` free query).
+ * Query the canister's HyperLogLog+HIP estimated unique monthly active EVM
+ * wallet count (`O(1)` free query; zero wallet addresses stored on-chain).
  *
  * When `epoch` is omitted, calls `getMonthlyActiveUsers()` for the canister's
  * active 30-day `currentEpoch()`. When `epoch` is provided, calls

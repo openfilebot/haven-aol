@@ -450,19 +450,45 @@ persistent actor {
   let marketCapCache = Map.empty<Text, MarketCapCacheEntry>();
   let tokenDecimalsCache = Map.empty<Text, Nat>();
 
-  // ── Monthly Active Users (MAU) counter (30-day epoch aligned) ──────
-  // Self-rotating, zero-maintenance unique-wallet tracker keyed by
+  // ── Monthly Active Users (MAU) HyperLogLog+HIP counter ─────────────
+  // Cycle-optimal, zero-address unique-wallet estimator aligned with
   // `currentEpoch()` (EPOCH_LENGTH_SECONDS = 2,592,000s = 30 days).
-  //   • `mauCurrentWallets` holds deduplicated lowercased EVM addresses
-  //     for the active epoch ONLY. On the first successful request of a
-  //     new epoch it is replaced with `Map.empty()`, releasing the prior
-  //     epoch's strings for GC without any cron/janitor endpoint.
-  //   • `mauByEpoch` retains only aggregate `Nat` counts per 30-day epoch
-  //     (~12 entries/year), powering O(1) unauthenticated public queries
-  //     without leaking wallet addresses.
-  // Survives upgrades automatically under `persistent actor`.
-  var mauEpoch : ?Nat = null;
-  var mauCurrentWallets = Map.empty<Text, Bool>();
+  //
+  //   • Fixed 4 KB register bank (`mauHllRegisters`): precision p = 12
+  //     (m = 4,096 8-bit registers) packed 8-per-word into 512 `Nat64`
+  //     words — fits in a single 4 KB Enhanced Orthogonal Persistence
+  //     page with O(1) constant memory regardless of traffic volume and
+  //     retains zero wallet addresses in heap or stable memory.
+  //   • Historic Inverse Probability (HIP / Martingale) streaming estimator
+  //     (Ting 2014): tracks the exact scaled modification-probability sum
+  //     `S = ∑ 2^(51 - M[j])` in `Nat64` (initially 4,096 × 2^51 = 2^63)
+  //     and accumulates `Δc = 2^63 / S` in Q*.32 fixed-point integer math.
+  //     Unbiased across all cardinalities (exact for 0, 1, …; ~1.30% std
+  //     error asymptotically — ~20% tighter than batch HLL at equal memory),
+  //     strictly monotonic, and 100% idempotent on repeat wallets.
+  //   • Zero-allocation hot path: unpacks the 20-byte EVM address into
+  //     three `Nat64` words in-place, hashes `(epoch, address)` with the
+  //     register-only 12-round Ascon-p^12 permutation (NIST SP 800-232),
+  //     and exits without writing memory whenever `rho <= oldVal` (100%
+  //     of repeat wallet requests and >99% of requests at scale).
+  //   • `mauCurrentCount` serves O(1) active-epoch queries directly from a
+  //     scalar; on epoch rollover (once per 30 days) the completed epoch's
+  //     estimate is archived into `mauByEpoch` and the 512 `Nat64` words
+  //     are zeroed in-place without reallocating.
+  let HLL_WORDS : Nat = 512;
+  let HLL_Q_BITS : Nat = 51;
+  let HLL_INIT_PROB_SUM : Nat64 = 0x8000000000000000; // 4,096 * 2^51 = 2^63
+  let HLL_EST_SCALE : Nat = 4_294_967_296; // 2^32
+  let HLL_EST_HALF_SCALE : Nat = 2_147_483_648; // 2^31
+  let ASCON_RC : [Nat64] = [
+    0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b,
+  ];
+
+  var mauHllEpoch : ?Nat = null;
+  let mauHllRegisters : [var Nat64] = VarArray.tabulate<Nat64>(512, func _ = 0);
+  var mauHllScaledProbSum : Nat64 = 0x8000000000000000;
+  var mauHllEstScaled : Nat = 0;
+  var mauCurrentCount : Nat = 0;
   let mauByEpoch = Map.empty<Nat, Nat>();
 
 
@@ -2490,53 +2516,231 @@ persistent actor {
     currentEpoch();
   };
 
-  // ── Monthly Active Users (MAU) helpers & public queries ────────────
+  // ── Monthly Active Users (MAU) HyperLogLog+HIP helpers & queries ───
 
-  /// Record a verified active EVM wallet in the current 30-day epoch.
-  /// Invoked only after EIP-712 signature recovery, policy gates, and key
-  /// derivation / attestation succeed, so rejected or spam requests never
-  /// inflate the counter. Self-rotates `mauCurrentWallets` when
-  /// `currentEpoch()` advances.
-  func recordActiveWallet(evmAddress : Text) {
-    let ep = currentEpoch();
-    switch (mauEpoch) {
-      case (?tracked) {
-        if (ep > tracked) {
-          mauCurrentWallets := Map.empty<Text, Bool>();
-          mauEpoch := ?ep;
-        };
+  func hexCharToNat64(c : Char) : Nat64 {
+    let code = Char.toNat32(c);
+    if (c >= '0' and c <= '9') { Nat64.fromNat(Nat.fromNat32(code - 48)) }
+    else if (c >= 'a' and c <= 'f') { Nat64.fromNat(Nat.fromNat32(code - 87)) }
+    else if (c >= 'A' and c <= 'F') { Nat64.fromNat(Nat.fromNat32(code - 55)) }
+    else { 0 };
+  };
+
+  // Unpack a 20-byte EVM address ("0x" + 40 hex chars, case-insensitive) into
+  // three 64-bit words (64 + 64 + 32 = 160 bits) without allocating strings
+  // or byte arrays on the heap.
+  func unpackEvmAddress(evmAddress : Text) : (Nat64, Nat64, Nat64) {
+    let chars = evmAddress.chars();
+    var w0 : Nat64 = 0;
+    var w1 : Nat64 = 0;
+    var w2 : Nat64 = 0;
+    var idx : Nat = 0;
+    switch (chars.next(), chars.next()) {
+      case (?'0', ?'x') {};
+      case (?'0', ?'X') {};
+      case (?a, ?b) {
+        w0 := Nat64.bitshiftLeft(hexCharToNat64(a), 4) ^ hexCharToNat64(b);
+        idx := 2;
       };
-      case null {
-        mauCurrentWallets := Map.empty<Text, Bool>();
-        mauEpoch := ?ep;
+      case (?a, null) {
+        w0 := hexCharToNat64(a);
+        idx := 1;
       };
+      case (null, _) {};
     };
-    let addr = toLowerHex(stripHexPrefix(evmAddress));
-    if (Map.get(mauCurrentWallets, Text.compare, addr) == null) {
-      Map.add(mauCurrentWallets, Text.compare, addr, true);
-      let prev = switch (Map.get(mauByEpoch, Nat.compare, ep)) {
-        case (?n) { n };
-        case null { 0 };
+    for (c in chars) {
+      let nib = hexCharToNat64(c);
+      if (idx < 16) {
+        w0 := Nat64.bitshiftLeft(w0, 4) ^ nib;
+      } else if (idx < 32) {
+        w1 := Nat64.bitshiftLeft(w1, 4) ^ nib;
+      } else if (idx < 40) {
+        w2 := Nat64.bitshiftLeft(w2, 4) ^ nib;
       };
-      Map.add(mauByEpoch, Nat.compare, ep, prev + 1);
+      idx += 1;
+    };
+    (w0, w1, w2);
+  };
+
+  // Register-only 64-bit wallet digest keyed by 30-day `ep` and domain-separated
+  // with "HavenMAU" via the 12-round Ascon-p^12 permutation (NIST SP 800-232).
+  // Executes entirely in five 64-bit WASM locals (zero heap allocations) while
+  // neutralizing vanity-address leading-zero skew and decorrelating epochs.
+  func hllHashWallet(ep : Nat, w0 : Nat64, w1 : Nat64, w2 : Nat64) : Nat64 {
+    let epWord = Nat64.fromNat(ep % 18_446_744_073_709_551_616);
+    var x0 : Nat64 = 0x80400c0600000000 ^ epWord;
+    var x1 : Nat64 = w0;
+    var x2 : Nat64 = w1;
+    var x3 : Nat64 = 0x8000000000000000 ^ w2;
+    var x4 : Nat64 = 0x486176656e4d4155; // "HavenMAU"
+    var r : Nat = 0;
+    while (r < 12) {
+      x2 := x2 ^ ASCON_RC[r];
+      x0 := x0 ^ x4;
+      x4 := x4 ^ x3;
+      x2 := x2 ^ x1;
+      let t0 = Nat64.bitnot(x0) & x1;
+      let t1 = Nat64.bitnot(x1) & x2;
+      let t2 = Nat64.bitnot(x2) & x3;
+      let t3 = Nat64.bitnot(x3) & x4;
+      let t4 = Nat64.bitnot(x4) & x0;
+      x0 := x0 ^ t1;
+      x1 := x1 ^ t2;
+      x2 := x2 ^ t3;
+      x3 := x3 ^ t4;
+      x4 := x4 ^ t0;
+      x1 := x1 ^ x0;
+      x0 := x0 ^ x4;
+      x3 := x3 ^ x2;
+      x2 := Nat64.bitnot(x2);
+      x0 := x0 ^ Nat64.bitrotLeft(x0, 45) ^ Nat64.bitrotLeft(x0, 36);
+      x1 := x1 ^ Nat64.bitrotLeft(x1, 3) ^ Nat64.bitrotLeft(x1, 25);
+      x2 := x2 ^ Nat64.bitrotLeft(x2, 63) ^ Nat64.bitrotLeft(x2, 58);
+      x3 := x3 ^ Nat64.bitrotLeft(x3, 54) ^ Nat64.bitrotLeft(x3, 47);
+      x4 := x4 ^ Nat64.bitrotLeft(x4, 57) ^ Nat64.bitrotLeft(x4, 23);
+      r += 1;
+    };
+    x0;
+  };
+
+  // Exact scaled probability 2^51 * Pr[rho > r] for a 51-bit rank suffix.
+  func hllRegWeight(r : Nat) : Nat64 {
+    if (r <= HLL_Q_BITS) {
+      Nat64.bitshiftLeft(1, Nat64.fromNat(HLL_Q_BITS - r));
+    } else {
+      0;
     };
   };
 
-  /// Public O(1) query: count of unique verified EVM wallets that completed
-  /// at least one gate or attestation request during the current 30-day
-  /// epoch (`currentEpoch()`). Returns `0` at the start of a new epoch
-  /// before any request arrives.
+  // Q*.32 fixed-point HIP increment: round((2^63 / probSum) * 2^32)
+  // = floor((2^95 + floor(probSum / 2)) / probSum).
+  // Computed in pure 64-bit integer shift-subtract arithmetic for all normal
+  // cardinalities (probSum > 2^31, up to ~17T unique users/epoch) with an
+  // exact Nat fallback for extreme saturation.
+  func hllHipDeltaScaled(probSum : Nat64) : Nat {
+    if (probSum <= 0x80000000) {
+      let sNat = Nat64.toNat(probSum);
+      return ((2 ** 95) + (sNat / 2)) / sNat;
+    };
+    var q : Nat64 = HLL_INIT_PROB_SUM / probSum;
+    var rem : Nat64 = HLL_INIT_PROB_SUM % probSum;
+    var bit : Nat = 0;
+    while (bit < 32) {
+      q := Nat64.bitshiftLeft(q, 1);
+      rem := Nat64.bitshiftLeft(rem, 1);
+      if (rem >= probSum) {
+        rem := rem - probSum;
+        q := q + 1;
+      };
+      bit += 1;
+    };
+    if (rem >= probSum - rem) {
+      q := q + 1;
+    };
+    Nat64.toNat(q);
+  };
+
+  // Zero the 4 KB register bank in-place (no array reallocation) for `newEpoch`.
+  func resetMauHllSketch(newEpoch : Nat, baselineCount : Nat) {
+    var i : Nat = 0;
+    while (i < HLL_WORDS) {
+      mauHllRegisters[i] := 0;
+      i += 1;
+    };
+    mauHllScaledProbSum := HLL_INIT_PROB_SUM;
+    mauHllEstScaled := 0;
+    mauCurrentCount := baselineCount;
+    mauHllEpoch := ?newEpoch;
+  };
+
+  /// Record a verified active EVM wallet in the current 30-day epoch's HLL+HIP
+  /// sketch without storing any wallet address. Invoked only after EIP-712
+  /// signature recovery, policy gates, and key derivation / attestation succeed,
+  /// so rejected or spam requests never touch the sketch. Self-rotates in-place
+  /// when `currentEpoch()` advances, archiving the finished epoch's estimate in
+  /// `mauByEpoch`.
+  func recordActiveWallet(evmAddress : Text) {
+    let ep = currentEpoch();
+    switch (mauHllEpoch) {
+      case (?tracked) {
+        if (ep < tracked) { return };
+        if (ep > tracked) {
+          if (mauCurrentCount > 0) {
+            Map.add(mauByEpoch, Nat.compare, tracked, mauCurrentCount);
+          };
+          let existing = switch (Map.get(mauByEpoch, Nat.compare, ep)) {
+            case (?n) { n };
+            case null { 0 };
+          };
+          resetMauHllSketch(ep, existing);
+        };
+      };
+      case null {
+        let existing = switch (Map.get(mauByEpoch, Nat.compare, ep)) {
+          case (?n) { n };
+          case null { 0 };
+        };
+        resetMauHllSketch(ep, existing);
+      };
+    };
+
+    let (w0, w1, w2) = unpackEvmAddress(evmAddress);
+    let h = hllHashWallet(ep, w0, w1, w2);
+
+    // Top 12 bits select register [0..4095]; next 51 bits (bits 51..1) determine
+    // rank rho in [1..52] via a termination sentinel at bit 12 after << 12.
+    let idx = Nat64.toNat(Nat64.bitshiftRight(h, 52));
+    var w : Nat64 = (Nat64.bitshiftLeft(h, 12) & 0xffffffffffffe000) ^ 0x1000;
+    var rho : Nat = 1;
+    while ((w & 0x8000000000000000) == 0) {
+      w := Nat64.bitshiftLeft(w, 1);
+      rho += 1;
+    };
+
+    let wordIdx = idx / 8;
+    let shift = Nat64.fromNat((idx % 8) * 8);
+    let word = mauHllRegisters[wordIdx];
+    let oldVal = Nat64.toNat(Nat64.bitand(Nat64.bitshiftRight(word, shift), 0xff));
+    if (rho > oldVal) {
+      mauHllEstScaled += hllHipDeltaScaled(mauHllScaledProbSum);
+      mauHllScaledProbSum := mauHllScaledProbSum - hllRegWeight(oldVal) + hllRegWeight(rho);
+      let clearMask = Nat64.bitnot(Nat64.bitshiftLeft(0xff, shift));
+      mauHllRegisters[wordIdx] := (word & clearMask) ^ Nat64.bitshiftLeft(Nat64.fromNat(rho), shift);
+      let est = (mauHllEstScaled + HLL_EST_HALF_SCALE) / HLL_EST_SCALE;
+      if (est > mauCurrentCount) {
+        mauCurrentCount := est;
+      };
+    };
+  };
+
+  /// Public O(1) query: HyperLogLog+HIP estimated count of unique verified EVM
+  /// wallets active during the current 30-day epoch (`currentEpoch()`). Reads
+  /// a single scalar for the active epoch and returns `0` at the start of a
+  /// new epoch before any request arrives.
   public query func getMonthlyActiveUsers() : async Nat {
-    switch (Map.get(mauByEpoch, Nat.compare, currentEpoch())) {
+    let ep = currentEpoch();
+    switch (mauHllEpoch) {
+      case (?tracked) {
+        if (tracked == ep) { return mauCurrentCount };
+      };
+      case null {};
+    };
+    switch (Map.get(mauByEpoch, Nat.compare, ep)) {
       case (?n) { n };
       case null { 0 };
     };
   };
 
-  /// Public O(1) query: count of unique verified EVM wallets recorded for a
-  /// specific 30-day `epoch` (current or historical). Returns `0` if no
-  /// activity was recorded in `epoch`.
+  /// Public O(1) query: HyperLogLog+HIP estimated count of unique verified EVM
+  /// wallets recorded for a specific 30-day `epoch` (current or historical).
+  /// Returns `0` if no activity was recorded in `epoch`.
   public query func getMonthlyActiveUsersByEpoch(epoch : Nat) : async Nat {
+    switch (mauHllEpoch) {
+      case (?tracked) {
+        if (tracked == epoch) { return mauCurrentCount };
+      };
+      case null {};
+    };
     switch (Map.get(mauByEpoch, Nat.compare, epoch)) {
       case (?n) { n };
       case null { 0 };

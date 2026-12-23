@@ -163,12 +163,12 @@ Attestation payload fields: `evmAddress`, `chain`, `tokenAddress`, `threshold`, 
 
 ### Usage telemetry (Monthly Active Users)
 
-Self-rotating, zero-maintenance unique-wallet counter aligned with the 30-day `currentEpoch()` clock. Every successful gate key derivation (v1, v3, v4 — including free-tier `threshold == 0`) and holding attestation (`attestHolding`, `batchAttestHolding`) records its verified lowercased `evmAddress` once per 30-day epoch. On the first successful request of a new epoch, the active wallet set resets automatically (no cron/janitor required) while aggregate `Nat` counts remain queryable in `O(1)` with zero wallet addresses retained historically or exposed publicly.
+Cycle-optimal, zero-address **HyperLogLog + Historic Inverse Probability (HIP)** unique-wallet counter aligned with the 30-day `currentEpoch()` clock (`p = 12`, `m = 4,096` registers packed into `512 × Nat64` = **4 KB** fixed memory, ~1.30% standard error). Every successful gate key derivation (v1, v3, v4 — including free-tier `threshold == 0`) and holding attestation (`attestHolding`, `batchAttestHolding`) hashes `(epoch, evmAddress)` in registers via 12-round Ascon-p^12 and updates the 4 KB HLL sketch in `O(1)` without storing any wallet addresses in heap or stable memory. Repeat requests from an already-seen wallet incur zero memory writes and zero B-tree operations. On the first successful request of a new epoch, the finished epoch's `Nat` estimate is archived to `mauByEpoch` and the 512 `Nat64` register words are zeroed in-place (no cron/janitor required).
 
 | Method | Call type | Description |
 |--------|-----------|-------------|
-| `getMonthlyActiveUsers` | query | Unique verified EVM wallets active in `currentEpoch()` (`0` before first request of a new epoch) |
-| `getMonthlyActiveUsersByEpoch` | query | Unique verified EVM wallets recorded for a given 30-day `epoch` (`0` if none) |
+| `getMonthlyActiveUsers` | query | HLL+HIP estimated unique verified EVM wallets active in `currentEpoch()` (`0` before first request of a new epoch) |
+| `getMonthlyActiveUsersByEpoch` | query | HLL+HIP estimated unique verified EVM wallets recorded for a given 30-day `epoch` (`0` if none) |
 
 ---
 
