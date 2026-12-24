@@ -30,6 +30,10 @@
     "./stream": {
       "types": "./dist/stream.d.ts",
       "default": "./dist/stream.js"
+    },
+    "./stream-player": {
+      "types": "./dist/stream-player.d.ts",
+      "default": "./dist/stream-player.js"
     }
   }
 }
