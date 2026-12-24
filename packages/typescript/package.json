@@ -12,7 +12,8 @@
   "dependencies": {
     "@icp-sdk/core": "6.1.4",
     "@icp-sdk/vetkeys": "0.7.0",
-    "ethers": "6.18.0"
+    "ethers": "6.18.0",
+    "filecoin-encryption-envelope": "0.1.2"
   },
   "devDependencies": {
     "@types/node": "26.6.12",
@@ -20,5 +21,15 @@
   },
   "engines": {
     "node": ">=18"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./stream": {
+      "types": "./dist/stream.d.ts",
+      "default": "./dist/stream.js"
+    }
   }
 }

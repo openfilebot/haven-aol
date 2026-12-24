@@ -92,6 +92,29 @@ export {
 } from "./fbl.js";
 export type { FblLeafPiece } from "./fbl.js";
 
+// ── Seekable sealed-object streaming (thin over filecoin-encryption-envelope) ──
+
+export type {
+  FetchPieceBytes,
+  FblStoredSourceOptions,
+  HttpPieceSourceOptions,
+  DecryptProgress,
+  KekKey,
+  RandomAccessSource,
+  SealedObject,
+} from "./stream.js";
+export {
+  bytesSource,
+  concatenateChunks,
+  fblStoredSource,
+  httpPieceSource,
+  isFeeEnvelope,
+  openSealed,
+  pieceUrlForPiece,
+  sealedSize,
+  singleBlockCarSource,
+} from "./stream.js";
+
 // ── Haven OS cross-site bridge (haven-os:v1) ──────────────────────────────────
 
 export type {
